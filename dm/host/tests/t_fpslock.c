@@ -9,7 +9,8 @@
 module_t g_mod[MAX_MOD];
 int g_nmod;
 static int writes;
-void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4); writes++; }
+static size_t width = 4;   // bytes per write: 8 for a row whose field is a double
+void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == width); writes++; }
 
 static void check(int which) {
     size_t len = 0x13000000;
@@ -21,7 +22,7 @@ static void check(int which) {
     int32_t *unity = (int32_t *)(base + 0x4afc868);
     *unity = which == 1 ? 60 : which == 4 ? -1 : which == 5 ? 0 : 30;
     uint8_t object[0x500] = {0};
-    float *f = NULL; int32_t *sync = NULL;
+    float *f = NULL; int32_t *sync = NULL; double *d = NULL;
     if (which == 3) g_mod[0].build_id[0] = '0';
     if (which == 6) {
         strcpy(g_mod[0].build_id, "c9a3dd7702075ecd90101f4555389582");
@@ -36,6 +37,10 @@ static void check(int which) {
         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
         f = (float *)object; f[0] = f[1] = 30;
         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+    } else if (which >= 9) {   // EA SPORTS FC 27: 1.8d.310c, then 1.8F.2caf, whose regulator global moved
+        strcpy(g_mod[0].build_id, which == 9 ? "a48c0de3bc353efa0e4d359bde05ef24" : "731ae9feaa0c8856657f5123951cf2d2");
+        *(uintptr_t *)(base + (which == 9 ? 0xda20e38 : 0xda67198)) = (uintptr_t)object;
+        d = (double *)object; d[0] = 15; d[1] = d[2] = 30; d[3] = 15; width = 8;
     }
     dm_fps_lock_tick();
     if (which == 0) {
@@ -48,16 +53,20 @@ static void check(int which) {
         assert(*unity == (which == 4 ? -1 : which == 5 ? 0 : 30));
     } else if (which == 6) assert(*f == 60 && writes == 1);
     else if (which == 7) assert(fabsf(*f - (1000.0f / 60 - 0.5f)) < 0.001f && writes == 1);
-    else assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1 && writes == 4);
+    else if (which == 8) assert(f[0] == 60 && f[1] == 60 && sync[0] == 1 && sync[1] == 1 && writes == 4);
+    else {   // the render frequency and its copy only, and again when the game sets 30 back
+        assert(d[0] == 15 && d[1] == 60 && d[2] == 60 && d[3] == 15 && writes == 2);
+        d[1] = 30; dm_fps_lock_tick(); assert(d[1] == 60 && writes == 3);
+    }
     munmap(base, len);
 }
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 11; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    puts("Frame limits: integer/float FPS, milliseconds, vsync copies, build gates and overrides passed");
+    puts("Frame limits: integer/float/double FPS, milliseconds, vsync copies, build gates and overrides passed");
 }

@@ -64,6 +64,10 @@ static const struct { const char *build, *what; uint64_t ptr_off; uint32_t field
     // is a new interpolated picture and the match clock keeps real time (measured: 7.6 game seconds a second at 60 as at 30). The game writes 30 again on scene changes, so it is held here.
     // Halving the pacer's budget alone (a cut of its 1.0 to 0.5) gave 60 presents of 30 pictures: the interpolation still stepped as at 30
     { "a48c0de3bc353efa0e4d359bde05ef24", "Frostbite render frequency", 0xda20e38, 8, FPS_F64, 2 },
+    // EA SPORTS FC 27 1.8F.2caf (v655360): the same regulator, found again by disassembly. Its global is written at main+0x9a262a4; +8 and +16 are filled with DefaultRenderFrequency at
+    // main+0x9a26088 (the settings' +0x24, read at main+0x9a25e40). The interpolation is main+0x9a26bf0 and the pacer main+0x9a28370, each 0x3ddf0 past its 1.8d.310c address.
+    // Seen in a running game (Mac): the log says "30 → 60 fps", a match runs at 60 and its clock keeps real time (7.4 to 7.6 game seconds a second with 6-minute halves)
+    { "731ae9feaa0c8856657f5123951cf2d2", "Frostbite render frequency", 0xda67198, 8, FPS_F64, 2 },
 };
 #define NLOCKS ((int)(sizeof k_locks / sizeof k_locks[0]))
 
