@@ -5,6 +5,7 @@
 #include "../dm.h"
 #include "../hle_profile.h"
 #include <assert.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <errno.h>
@@ -39,7 +40,14 @@ static const case_t CASES[] = {
 };
 #define NCASES ((int)(sizeof CASES / sizeof CASES[0]))
 
+// Another mapping, 3 host pages long, where mmap would put the guest block: the block then comes right behind it, on an odd page
+static void put_in_the_way(size_t reserve) {
+    void *a = mmap(NULL, reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(a != MAP_FAILED);
+    assert(!munmap(a, reserve) && mmap(a, 3 * (size_t)getpagesize(), PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == a);
+}
+
 static int child(const case_t *c) {
+    put_in_the_way(c->reserve);
     char path[512]; snprintf(path, sizeof path, "%s/%s", getenv("LAYOUT_DIR") ?: ".", c->profile);
     setenv("DM_PROFILE", path, 1);
     const struct dm_profile *p = dm_profile();
@@ -61,6 +69,7 @@ static int child(const case_t *c) {
              && alias_addr == aslr + 0x10000000ull && stack_addr == alias_addr + c->alias
              && heap_addr == stack_addr + c->stack && total == c->pool && sysres == c->sysres;
     if (used != c->used) { printf("  [RED] used memory %#llx, profile says %#llx\n", (unsigned long long)used, (unsigned long long)c->used); ok = 0; }
+    if ((alias_addr | stack_addr | heap_addr) & 0x1fffff) { printf("  [RED] a region does not start on 2 MB\n"); ok = 0; }
     // SetHeapSize must succeed inside the runtime region
     { uint64_t regs[31] = {0}; regs[1] = heap_size / 2; svc_dispatch(0x01, regs, 0); if (regs[0]) { printf("  [RED] SetHeapSize(%#llx) failed %#llx\n", (unsigned long long)(heap_size / 2), (unsigned long long)regs[0]); ok = 0; } }
     // an explicit-profile mismatch must be visible, not silently ignored

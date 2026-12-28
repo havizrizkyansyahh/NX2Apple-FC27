@@ -18,6 +18,9 @@
 // The layout comes from the runtime game profile (hle_profile.h): DM_PROFILE's mem_reserve / mem_alias / mem_stack / app_pool /
 // mem_used / sys_resource, else the compiled profile's values. All of them are read once, in mem_init_once().
 #define RESERVE g_reserve
+// Horizon starts the heap, alias and stack regions on 2 MB, mmap promises only a host page (16 KB), and games rely on the difference:
+// docs/reference/memory.md, "The guest block starts on 2 MB".
+#define REGION_ALIGN ((size_t)0x200000)
 static uint64_t g_reserve;         // the whole block (profile mem_reserve)
 static uint8_t *g_as;              // ASLR region base = the whole block
 static uint8_t *g_heap; static _Atomic size_t g_heap_cur; static size_t g_heap_cap;
@@ -39,8 +42,12 @@ static void mem_init_once(void) {
         p->mem_stack > RESERVE - 0x10000000 - p->mem_alias ||
         ((RESERVE | p->mem_alias | p->mem_stack) & (pg - 1)))
         die("guest address-space profile has invalid native boundaries");
-    g_as = mmap(NULL, RESERVE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (g_as == MAP_FAILED) die("reserve guest AS");
+    // 2 MB more than needed, then the ends are given back: behind another mapping the block would start on any host page
+    uint8_t *raw = mmap(NULL, RESERVE + REGION_ALIGN, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (raw == MAP_FAILED) die("reserve guest AS");
+    g_as = (uint8_t *)(((uintptr_t)raw + REGION_ALIGN - 1) & ~(uintptr_t)(REGION_ALIGN - 1));
+    if (g_as > raw) munmap(raw, (size_t)(g_as - raw));
+    munmap(g_as + RESERVE, (size_t)(raw + REGION_ALIGN - g_as));
     // Fixed partition (all inside the reserved block): alias 2.875 GB, stack 256 MB, heap the remaining 1.625 GB.
     // In newer SDKs the AddressRegionManager always takes 0x3fe00000 (~1 GB) at the start of the alias region as its node area (sdk 0x134728) before handing out regions; with a 512 MB alias region the very first AllocateAddressRegion fails (0x1803).
     // SMBW also defines a 1792000 KB (1.75 GB) VirtualAddressMemory in HeapDef (System/HeapSize): it is subtracted from the memory pool before the heap is opened (SetHeapSize asks for only 0x5be00000),

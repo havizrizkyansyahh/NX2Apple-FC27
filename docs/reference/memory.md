@@ -13,6 +13,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Check:** measure before sizing (`DM_SVC=1`: the `SetHeapSize` request and the highest `MapPhysicalMemory` address).
 - **Note:** on iOS without the extended-virtual-addressing entitlement a single 6 GB reservation succeeds and 7 GB fails, but Metal and the rest of the process need address space too; 5 GB is the total proven on a phone (D2R).
 
+### The guest block starts on 2 MB
+
+- **Symptom:** the game crashes inside its own allocator a few seconds into every match in some starts of the host, and never in the others: EA SPORTS FC 27 at `main+0x181a314` (the free of a pose array) or `main+0x96dac58` (an allocation), in 24 of 200 starts.
+- **Cause:** Horizon starts the heap, alias and stack regions on 2 MB. The host took its block where `mmap` put it, which is only sure to be a host page (16 KB). Mostly that was a multiple of 4 MB, but sometimes the block came right behind the loader's freed 13.3 MB buffer for the `sdk` file, so every region began at `…d48000`. Frostbite's allocator looks up the heap of an address in a table with one entry per 64 KB (lookup `main+0x18143c0`; `main+0x18141d0` enters a region, from its start rounded down, for its size). With regions off a 64 KB boundary, the last 32 KB of each one belong to the next region's heap in that table. A block allocated there by one heap was freed into another; from then on both heaps handed out the same memory.
+- **Fix:** `mem_init` (`hle_svc.c`) reserves 2 MB more, starts the block on the first 2 MB boundary and gives the rest back.
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360). Any game that derives something from the high bits of a heap address is exposed.
+- **Check:** the log line `guest AS`: the base must be a multiple of 0x200000. `t_layout_runtime` puts another mapping in the way and checks every region. For a crash that comes and goes between starts, compare that base between good and bad runs before anything else.
+
 ## Heap and application pool
 
 ### Provisional Unreal layout leaves no heap
