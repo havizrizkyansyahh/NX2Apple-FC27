@@ -34,7 +34,7 @@ class NroPack(unittest.TestCase):
         (dst / 'nro.tsv').write_text('# name\tsha256\tsize\tnrr\twhere\n' + self.row)
 
     def rewrite_process(self, cmd, **kwargs):
-        self.rewrites += 1; (Path(cmd[3]) / f'{cmd[4]}.patched.bin').write_bytes(b'rewritten')
+        self.rewrites += 1; self.scan = kwargs['env'].get('DM_NSO_SCAN'); (Path(cmd[3]) / f'{cmd[4]}.patched.bin').write_bytes(b'rewritten')
         return types.SimpleNamespace(poll=lambda: 0, returncode=0)
 
     def build(self): nsp.rewrite(sys.executable, self.repo, self.exe, self.out, {}, self.logs, self.g)
@@ -77,6 +77,22 @@ class NroPack(unittest.TestCase):
         build(); self.assertEqual(self.rewrites, 3)
         env['DM_GAME'] = foreign.parent.name
         build(); self.assertEqual(self.rewrites, 4)
+
+    def test_native_scans_where_rustc_can_make_them(self):
+        """the rewriter gets the library of the source as it is now; without a compiler, or when it fails, it runs all the same and the build says so once"""
+        src, lib = self.repo / 'dm/tools/nso_scan.rs', self.tmp / 'tools/libnso_scan.dylib'
+        sys.path.insert(0, str(REPO / 'dm/tools')); self.addCleanup(sys.path.pop, 0); import nso_scan
+        def rustc(out, exe, env):
+            self.assertEqual(exe, '/found/rustc'); self.assertFalse(out.exists())
+            if src.read_text() == 'foreign': raise OSError(86, 'Bad CPU type in executable')
+            if src.read_text() == 'broken': return types.SimpleNamespace(returncode=1, stderr='warning: x\nerror[E0425]: broken\nmore\n')
+            out.write_bytes(b'library'); return types.SimpleNamespace(returncode=0, stderr='')
+        for text, found, scan, said in (('v1', '/found/rustc', str(lib), ''), ('broken', '/found/rustc', None, 'Python: error[E0425]: broken'), ('foreign', '/found/rustc', None, 'Bad CPU type'), ('v2', None, None, 'no Rust compiler'), ('v3', '/found/rustc', str(lib), '')):
+            src.write_text(text); self.rewrites = 0; nsp.PROG.reset_mock()
+            with mock.patch.object(nsp.shutil, 'which', return_value=found), mock.patch.object(nso_scan, 'build', rustc): self.build(); self.build()
+            self.assertEqual((self.rewrites, self.scan), (1, scan), text)
+            lines = [c.args[0] for c in nsp.PROG.say.call_args_list]
+            self.assertEqual(len(lines), bool(said), lines); self.assertIn(said, ''.join(lines))
 
 
 if __name__ == '__main__': unittest.main()

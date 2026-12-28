@@ -484,6 +484,13 @@ starts = sorted(x for x in starts if x < TEXT_END)
 # Data blocks in the text (nso_code.py: Absolum's main starts with 1.7 MB of them) are not code: words there that read as rewrite sites are left alone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import nso_code
+# The scans of the whole text compiled (nso_scan.rs, the library DM_NSO_SCAN names; scripts/build_ipa_from_nsp.py makes it where rustc is installed), or None: the same scans in Python.
+# Each use of NATIVE below stands in for the Python beside it, with the same result
+NATIVE = None
+if os.environ.get('DM_NSO_SCAN'):
+    import nso_scan
+    NATIVE = nso_scan.load()
+if NATIVE: nso_code.undecodable = NATIVE.undecodable
 DATA_BLOCKS = nso_code.data_blocks(IMG, TEXT_END, md)
 CODE_RANGES = list(zip([0] + [e for _, e in DATA_BLOCKS], [s for s, _ in DATA_BLOCKS] + [TEXT_END]))
 md_lite = Cs(CS_ARCH_ARM64, CS_MODE_ARM)   # no details: the x18 scan reads only the operand text
@@ -499,12 +506,13 @@ def x18_words(lo, hi):
             if R18.search(op): out.add(addr)
         a = last + 4 if last + 4 >= end else last + 8   # the chunk is done, or the word after the last decoded one is no instruction
     return out
-x18 = set().union(*(x18_words(s, e) for s, e in CODE_RANGES))
+x18 = set() if NATIVE else set().union(*(x18_words(s, e) for s, e in CODE_RANGES))
 kinds = {}
 # Spin wait candidates (see "Spin waits" below): backward direct branches (b, b.cond, cbz / cbnz, tbz / tbnz) at most SPIN_WIN bytes back, by target
 SPIN_WIN, SPIN_TOPS = 512, {0x16, 0x17, 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7}
 spin_cand = {}
-for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
+if NATIVE: kinds, spin_pairs = NATIVE.sites(IMG, CODE_RANGES, SPIN_WIN)
+for o in (o for s, e in CODE_RANGES if not NATIVE for o in range(s, e, 4)):
     w = struct.unpack_from('<I', IMG, o)[0]
     if w >> 24 in SPIN_TOPS:
         t = w >> 24
@@ -895,11 +903,14 @@ if any(fb - fa > BIG_FN for fa, fb in funcs):
     sites18 = sorted(a for a, (k, _) in kinds.items() if k == 'x18'); split = []
     for fa, fb in funcs:
         if fb - fa <= BIG_FN: split.append((fa, fb)); continue
-        ps, far = pieces(fa, fb); far_into += far
+        ps, far = NATIVE.pieces(IMG, fa, fb, PIECE, PIECE_B) if NATIVE else pieces(fa, fb); far_into.append(far)
         split += [(p, q) for p, q in ps if bisect.bisect_left(sites18, p) < bisect.bisect_left(sites18, q)]   # the pieces that hold x18 sites
         print(f'function {fa:#x}..{fb:#x} ({(fb - fa) / 2**20:.2f} MB, no unwind entries) analysed in {len(ps)} pieces')
     funcs = split
 for fa, fb in funcs:
+    if NATIVE and (only := NATIVE.windows(IMG, fa, fb)) is not None:   # no br x18 here and no branch into a window: nothing below would find more than these windows
+        for s, e in only: windows.append(list(md.disasm(bytes(IMG[s:e]), s))); done |= set(range(s, e, 4))
+        continue
     insl = disasm_fn(fa, fb)
     ws = find_windows(insl)
     for wseg in ws:
@@ -949,9 +960,9 @@ for fa, fb in funcs:
     for a_, tgt in tabjumps.items():
         if fa <= a_ < fb: assert not any(t in inwin and t not in heads for t in tgt), f'jump table target into window {a_:x}'
     rmid_all |= rmid
-if far_into:   # functions analysed in pieces (pieces above): their far b / bl, and every jump table's targets (a cut may follow a br x18), may not land inside a window or a retry block
+if any(map(len, far_into)):   # functions analysed in pieces (pieces above): their far b / bl, and every jump table's targets (a cut may follow a br x18), may not land inside a window or a retry block
     win_mid = {x.address for wseg in windows for x in wseg[1:]}
-    for at, to in far_into: assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
+    for at, to in (p for far in far_into for p in far): assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
     for at, tgt in tabjumps.items(): assert not any(t in win_mid or t in rmid_all for t in tgt), f'jump table target into a window or retry block {at:x}'
 
 def put_branch(at, to): struct.pack_into('<I', IMG, at, B(at, to))
@@ -1074,7 +1085,9 @@ SPIN_BAD = {'bl', 'blr', 'br', 'ret', 'eret', 'svc', 'hvc', 'smc', 'brk', 'hlt',
             'tlbi', 'drps', 'dcps1', 'dcps2', 'dcps3', 'blraa', 'blrab', 'blraaz', 'blrabz', 'braa', 'brab', 'braaz', 'brabz', 'retaa', 'retab', 'eretaa', 'eretab'}
 spin_dec = {}
 def spin_ins(a):
-    if a not in spin_dec: spin_dec[a] = next(md.disasm(bytes(IMG[a:a + 4]), a), None)
+    if a not in spin_dec:
+        if len(spin_dec) >= 0x4000: spin_dec.clear()   # almost 4 KB an instruction: all kept, they took 19 GB on EA SPORTS FC 27's main. The heads come in address order, so a region still finds its neighbours'
+        spin_dec[a] = next(md.disasm(bytes(IMG[a:a + 4]), a), None)
     return spin_dec[a]
 def spin_norm(n):
     n = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(n, n)
@@ -1329,6 +1342,7 @@ def spin_emit(g):
         if x.mnemonic == 'b': put_branch(b, cpy[T])
         else: st = here(); emit(spin_rebranch(x, here(), cpy[T])); emit(B(here(), b + 4)); put_branch(b, st)
     stat('spin')
+if NATIVE: spin_cand = NATIVE.spin_heads(IMG, spin_pairs)   # without most of the heads that spin_region rejects
 spin_regions = [g for g in (spin_region(T, spin_cand[T]) for T in sorted(spin_cand)) if g]   # all found on the unchanged image first: emitting patches back-edges
 spin_sites = [(g['T'], sorted(g['valid']), sum(len(g['nodes'][a]['ins']) for a in g['R'])) for g in spin_regions]
 for g in spin_regions: spin_emit(g)

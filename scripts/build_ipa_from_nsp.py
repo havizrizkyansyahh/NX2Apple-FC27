@@ -965,10 +965,24 @@ def nro_modules(g, exe_dir, nros):
     return set_keys(g, {'modules': (' '.join(mods), f'the NROs the game loads at run time import from {why}, which main does not')}, 'After the NRO collection')
 
 
+def native_scans(repo, tools, env):
+    """The environment for patch_nso.py with its scans of the whole text compiled (dm/tools/nso_scan.rs → <tools>/libnso_scan.dylib, which DM_NSO_SCAN names). Without a Rust compiler, or when it fails,
+    the environment as it was: the rewriter then scans in Python, with the same result but minutes slower on a long text (EA SPORTS FC 27's main: 37 s against 9 min)"""
+    if os.name != 'posix' or not (repo / 'dm/tools/nso_scan.rs').is_file(): return env
+    rustc = shutil.which('rustc', path=os.pathsep.join([env.get('PATH', os.defpath), os.path.expanduser('~/.cargo/bin')]))
+    if not rustc: say('no Rust compiler (brew install rust): the rewriter scans in Python, with the same result but slower on a big game'); return env
+    import nso_scan
+    lib = tools / 'libnso_scan.dylib'; rmtree(lib); tools.mkdir(parents=True, exist_ok=True)
+    try: r = nso_scan.build(lib, rustc, env); made, out = not r.returncode and lib.is_file(), r.stderr
+    except OSError as e: made, out = False, str(e)   # a compiler for another processor
+    if not made: say('nso_scan.rs did not compile, so the rewriter scans in Python: ' + next((l for l in out.splitlines() if l.startswith('error')), out.strip()[-200:] or 'no output')); return env
+    return dict(env, DM_NSO_SCAN=str(lib))
+
+
 def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     """patch_nso.py on every code module (each writes its own <module>.* files, all the same build_src.sha256 line), each with its log, as many at once as the Mac has cores.
     The modules are the profile's and the NROs the game registers (collect_nros; nro.tsv beside them lists those); a provisional profile first gets the subsdks those NROs import from (nro_modules).
-    Reused when the modules, patch_nso.py (with nso_code.py, nso_asm.py and the selected profile's function rules / the patch files of their builds), its switches and capstone are as at the
+    Reused when the modules, patch_nso.py (with nso_code.py, nso_asm.py, nso_scan and the selected profile's function rules / the patch files of their builds), its switches and capstone are as at the
     last successful rewrite (Monster Hunter Rise's main alone takes 5.5 min). Returns the profile"""
     import capstone
     PROG.stage('rewrite', step='checking the inputs')
@@ -980,12 +994,13 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     src = {m: exe_dir / m for m in mods} | nros
     names = list(src)
     kf = out.with_name(out.name + '.key')
-    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'nso_code.py', 'nso_asm.py', 'nso_match.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
+    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'nso_code.py', 'nso_asm.py', 'nso_match.py', 'nso_scan.py', 'nso_scan.rs')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME')})
     if all((out / f'{m}.patched.bin').is_file() for m in names) and reused(kf, key) is not None:
         PROG.end(f'{", ".join(mods)}{f" and {len(nros)} NROs" if nros else ""}, reused (inputs unchanged)'); return g
     tmp = out.with_name(out.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
     if manifest.is_file(): shutil.copyfile(manifest, tmp / 'nro.tsv')   # refused-only manifests preserve the game's offline registration path too
+    env = native_scans(repo, out.with_name('tools'), env)
     PROG.set(step=', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''), done=0, total=len(names), unit='modules')
     procs, logf, todo, cores = {}, {}, list(names), max(2, os.cpu_count() or 4)
     try:

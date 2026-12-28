@@ -85,6 +85,11 @@ def fde_ranges(img):
     return sorted(out)
 
 
+def undecodable(img, s, e, md):
+    """How many words of [s, e) are no instruction (patch_nso.py may put the native count of nso_scan.py in its place)"""
+    return sum(1 for a in range(s, e, 4) if next(md.disasm_lite(bytes(img[a:a + 4]), a), None) is None)
+
+
 def data_blocks(img, text_end, md, lo=0):
     """Sorted [(start, end)] of the data blocks in text [lo, text_end) (see the module docstring).
     md: a capstone AArch64 disassembler. lo is the text segment's offset inside img: 0 for an NSO,
@@ -100,8 +105,7 @@ def data_blocks(img, text_end, md, lo=0):
     for s, e in gaps:
         s, e = (s + 3) & ~3, e & ~3
         if e - s < DATA_MIN: continue
-        undecodable = sum(1 for a in range(s, e, 4) if next(md.disasm_lite(bytes(img[a:a + 4]), a), None) is None)
-        if undecodable * 4 > (e - s) // 4: out.append((s, e))
+        if undecodable(img, s, e, md) * 4 > (e - s) // 4: out.append((s, e))
     return out
 
 

@@ -223,6 +223,24 @@ To enroll a cut for any game's own module:
 - **Found on:** [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md) 1.0.1 `main`; also [Octopath Traveler 0](../../dm/games/01005270232F2000/README.md), [DRAGON QUEST XI S: Echoes of an Elusive Age – Definitive Edition](../../dm/games/01006C300E9F0000/README.md), [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md).
 - **Check:** DRAGON QUEST VII Reimagined's `main` came out byte-identical to its rewrite by the previous `patch_nso.py`. FINAL FANTASY RESONANCE's came out the same as with `b` counted up to 1 MB (3 and 136 pieces), and DRAGON QUEST XI S's (292 pieces) and Octopath Traveler 0's the same as with 1 MB pieces and `b` within 256 KB (75 pieces for DQ XI S), so the analysis does not depend on where the cuts fall.
 
+### Decoded instructions kept by the spin wait search
+
+- **Symptom:** the rewriter's footprint climbs to 20 GB and the Mac swaps, after the last `analysed in pieces` line.
+- **Cause:** the search for spin waits (`spin_ins`) kept every instruction it had decoded until the end, almost 4 KB each with its operands. It decodes the short loops of the whole text; in 195 MB of text they took 19 GB.
+- **Fix:** the cache is emptied when it holds 16,384 instructions. The loop heads come in address order, so a region still finds its neighbours' instructions there.
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360) `main`: a peak of 21.7 GB before, 1.3 GB after.
+- **Check:** its `main`, `sdk`, `rtld` and renderer NRO come out byte-identical.
+
+### Native scans of a long text
+
+- **Symptom:** the rewriter takes minutes on one module, on one core and without an error.
+- **Cause:** it asks a few questions about every word of the text in Python: does it decode, does it name `x18`, is it a rewrite site, is it a backward branch and may its target be the head of a spin wait. EA SPORTS FC 27's `main` has 48.7 million words and 932,529 such targets.
+- **Fix:** `dm/tools/nso_scan.rs` answers them in compiled code on all cores; every decision stays in `patch_nso.py`. Of the branch targets it leaves out those that the full check (`spin_region`) is bound to reject because each pass reads a register and then writes it (a counter, a cursor, a list pointer): 43,319 are left to Python here. The build script compiles the library into `<id>_build/tools` when it finds a Rust compiler (`brew install rust`; one file, no crates, nothing to download) and names it in `DM_NSO_SCAN`. Without a compiler, or when the library does not load or a scan fails, the rewriter does the same scans in Python, and the build output or the rewrite log says so.
+- **By hand:** `rustc --edition 2021 -C opt-level=3 --crate-type cdylib -o libnso_scan.dylib dm/tools/nso_scan.rs`, then `DM_NSO_SCAN=$PWD/libnso_scan.dylib` before `patch_nso.py`.
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360) `main`: 37 s instead of 9 minutes, both at a peak of 1.3 GB.
+- **Check:** its `main`, `sdk` and `rtld` come out byte-identical with the library, without it, and from the `patch_nso.py` before it; so does its renderer NRO with the library. `dm/tools/tests/test_nso_scan.py` compares each scan with its Python on random and hand-picked words. Open: no other game's modules have been compared yet.
+- **Note:** a change to `x18_words`, the linear scan, `pieces`, `find_windows`, `SPIN_STOP` or what `spin_region` accepts in `patch_nso.py`, or to `undecodable` in `nso_code.py`, needs the same change in `nso_scan.rs`.
+
 ### Disassembly goes on after undecodable words
 
 - **Symptom:** `KeyError` at `site_br` for a `br x18` that is an ordinary byte jump table.
@@ -273,4 +291,4 @@ To enroll a cut for any game's own module:
 
 ## Checking a rewriter change
 
-Rewrite every extracted module of every title with the old and the new `patch_nso.py` and compare all outputs; only `build_src.sha256` (the rewriter's own hash) may differ for titles the change is not meant for.
+Rewrite every extracted module of every title with the old and the new `patch_nso.py` and compare all outputs; only `build_src.sha256` (the rewriter's own hash) may differ for titles the change is not meant for. Do it with the [native scans](#native-scans-of-a-long-text) and without them: both must give the same files.
