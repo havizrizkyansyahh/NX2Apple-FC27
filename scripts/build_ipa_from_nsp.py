@@ -1479,7 +1479,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     m = re.search(r'shaders: (\d+) \(', (logs / 'shader_split.log').read_text(errors='replace'))
     if m and m.group(1) == '0':   # dmsh_build.py would make no library, and the iOS shader step stop with no word of why
         raise BuildError('the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader')
-    # pso_pairs.tsv (the pairs of agl BAHS program variations, which only the pipeline prebuild reads): checked like the others where the profile has one; else kept beside the
+    # pso_pairs.tsv (the pairs of agl BAHS program variations and of Frostbite's cas files, which only the pipeline prebuild reads): checked like the others where the profile has one; else kept beside the
     # package (pso_pairs_path), so a profile made before the table existed still packs and its prebuild still gets the pairs
     if provisional or g.table('pso_pairs.tsv').is_file(): names += ('pso_pairs.tsv',)
     else: shutil.copyfile(tmp / 'tables' / 'pso_pairs.tsv', pkg.with_name('pso_pairs.tsv'))

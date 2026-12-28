@@ -37,6 +37,8 @@
 #   · control sections loose in main, in no GLSLC output or BNSH file (Advance Wars 1+2: Re-Boot Camp's Bink 2 shaders): paired with their code areas by data records or adjacency, see raw_shaders
 #   · EA BIG archives (FIFA 18, eabig.py): every member, its EASF (AES-128-CBC, the key from main) and chunkzip (deflate) layers removed, archives inside expanded, each scanned like a loose
 #       file; FIFA 18's GLSLC outputs are in the 'NXSHADER' .fxo files of data/fifarna/shader.big and shaderboot.big in datax.big, see big_jobs and big_shaders
+#   · Frostbite cas files (EA SPORTS FC 27, Oodle Leviathan blocks decoded by the game's own decoder in the Mac host): which vertex and pixel shaders go together, see fbcas_shaders and fb_pairs;
+#       the shaders themselves come from the run-time capture (main(), nvn_capture)
 #   · SNVN (Retro Studios, Donkey Kong Country: Tropical Freeze): zlib program records in the SNVN chunks of MaterialArchive.arc, of the MTRL resources in its .pak archives
 #       and of the startup material archive LZSS-compressed in main, see rfrm_shaders and retro_main_forms
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
@@ -52,7 +54,7 @@
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
 import collections, concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import frostbite, uepak
 GAME = _game.load()   # the current game profile (DM_GAME, required): source group rules and the table header note
 GROUPS, NOTE = GAME.pairs('shader_groups'), GAME.get('shader_note')
 # The sources are what the game files hold, with no profile switch: GLSLC outputs in main (glslc_shaders), the outputs the game compiles at run time when a capture is there (DM_GLSLC_CAPTURE,
@@ -1536,13 +1538,15 @@ def trinity_shaders(path, rel, packs, out):
 
 # ---- Frostbite cas files (EA SPORTS FC 27) ----
 # The engine's superbundles keep every resource in .cas files (Data/NX/superbundlelayout/*/cas_NN.cas, about 1 GB each, 32 GB in all): chunks of blocks one after another, each block an 8-byte
-# big-endian header {u32 flags << 24 | decoded size, u16 compression, u16 stored size} and its bytes. Compression 0x1970 is Oodle Leviathan (the stream starts 8C 0C; nearly every block),
-# 0x1170 / 0x1570 Oodle too, 0x0f70 Zstandard, 0x0970 LZ4, 0x0270 zlib, 0x0070 stored (size = the decoded size). The toc / bundle tables are not read: every block is decoded in file order
-# (the game's own OodleLZ_Decompress in the Mac host, oodle()), so a chunk's data comes out whole, and the decoded stream is scanned in windows for every shader container the split knows.
-# Bytes that are no block header (the cas file's own header, padding) are skipped up to the next one that is followed by another (or the file's end)
+# big-endian header {u32 flags << 24 | decoded size, u16 compression, u16 stored size} and its bytes; the compression's low digit holds bits 16 to 19 of the stored size (0x1971: 64 KB or
+# more). Compression 0x1970 is Oodle Leviathan (the stream starts 8C 0C; nearly every block),
+# 0x1170 / 0x1570 Oodle too, 0x0f70 Zstandard, 0x0970 LZ4, 0x0270 zlib, 0x0070 stored (size = the decoded size). Every block is decoded in file order (the game's own OodleLZ_Decompress in
+# the Mac host, oodle()), so a chunk's data comes out whole, and the decoded stream is scanned in windows for every shader container the split knows.
+# Bytes that are no block header (the cas file's own header, padding) are skipped up to the next one that is followed by another, by a bundle manifest (frostbite.py: they lie between the
+# blocks) or by the file's end. Which vertex and pixel shaders go together (the pipeline prebuild's pairs) comes from the shader resources among the blocks: frostbite.Reader, fb_pairs
 FBCAS = 'Frostbite cas'
 FB_COMP = {0x1970: 'oodle', 0x1170: 'oodle', 0x1570: 'oodle', 0x0f70: 'zstd', 0x0970: 'lz4', 0x0270: 'zlib', 0x0070: 'stored'}
-FB_HDR = re.compile(rb'[\x00-\x01][\x00-\x10]..[\x00\x02\x09\x0f\x11\x15\x19]\x70', re.S)
+FB_HDR = re.compile(rb'[\x00-\x01][\x00-\x10]..[\x00\x02\x09\x0f\x11\x15\x19][\x70-\x7f]', re.S)
 def fbcas_jobs(files):
     """Frostbite .cas files → ([(path, rel, (FBCAS,))], their paths): one job per file, read through mmap block by block (never whole: 8 workers reading 1 GB files whole filled a MacBook Air's memory)"""
     cas = [(p, r) for p, r in files if p.endswith('.cas') and '/superbundlelayout/' in p.replace(os.sep, '/')]
@@ -1552,10 +1556,9 @@ def fb_block(d, i):
     """the block header at i → (decoded size, compression, stored size) when it looks like one, else None"""
     if i + 8 > len(d): return None
     w, comp, cs = struct.unpack_from('>IHH', d, i)
-    n = w & 0xFFFFFF
+    n, size, comp = w & 0xFFFFFF, cs | (comp & 0xf) << 16, comp & 0xfff0
     if comp not in FB_COMP or not 0 < n <= 0x100000: return None
-    size = n if comp == 0x0070 else cs
-    if not 0 < size or i + 8 + size > len(d): return None
+    if not 0 < size or comp == 0x0070 and size != n or i + 8 + size > len(d): return None
     return n, comp, size
 
 def oodle_try(comp, n):
@@ -1575,8 +1578,9 @@ def oodle_try(comp, n):
     data = p.stdout.read(got) if got else b''
     return data if got == n else None
 
+FbRefs = collections.namedtuple('FbRefs', 'names code pairs')   # what one cas file adds to fb_pairs (frostbite.Reader)
 def fbcas_shaders(path, rel, out, window=32 << 20, over=4 << 20):
-    import mmap, zlib
+    import bisect, mmap, zlib
     zs = None; stats = collections.Counter(); buf = bytearray(); base = 0
     def scan(final=False):
         nonlocal buf, base
@@ -1586,14 +1590,17 @@ def fbcas_shaders(path, rel, out, window=32 << 20, over=4 << 20):
         stats['glslc magics'] += b.count(b'\x91\x68\x86\x19'); stats['control magics'] += b.count(CTL_MAGIC); stats['shaders'] += len(out) - n0
         if not final: base += len(buf) - over; buf = buf[-over:]
     with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        rd = frostbite.Reader(d); man = rd.manifests; at = sorted(man)
         i = 0
         while i < len(d):
-            h = fb_block(d, i)
-            if h is None or (i + 8 + h[2] < len(d) and fb_block(d, i + 8 + h[2]) is None):
-                m = FB_HDR.search(d, i + 1)
-                if not m: break
-                stats['resyncs'] += 1; i = m.start(); continue
-            n, comp, size = h; raw = d[i + 8:i + 8 + size]; kind = FB_COMP[comp]
+            if i in man: i = man[i]; continue
+            h = fb_block(d, i); end = i + 8 + h[2] if h else 0
+            if h is None or (end < len(d) and end not in man and fb_block(d, end) is None):
+                m = FB_HDR.search(d, i + 1); k = bisect.bisect_right(at, i)
+                nxt = min(([m.start()] if m else []) + at[k:k + 1], default=None)
+                if nxt is None: break
+                stats['resyncs'] += 1; i = nxt; continue
+            n, comp, size = h; raw = d[i + 8:end]; kind = FB_COMP[comp]
             try:
                 if kind == 'stored': data = raw[:n]
                 elif kind == 'oodle': data = oodle_try(raw, n)
@@ -1604,11 +1611,27 @@ def fbcas_shaders(path, rel, out, window=32 << 20, over=4 << 20):
                 else: data = zlib.decompress(raw)
             except Exception: data = None
             if data is None or len(data) != n: stats[f'{kind} failed'] += 1; i += 1; continue
-            stats[kind] += 1; stats['decoded MB'] += n; buf += data; i += 8 + size
+            stats[kind] += 1; stats['decoded MB'] += n; buf += data; rd.block(i, end, data); i = end
             if len(buf) >= window: scan()
     if buf: scan(final=True)
     stats['decoded MB'] = round(stats['decoded MB'] / 2**20)
+    for k, v in (('manifests', len(man)), ('shader code names', len(rd.names)), ('shader code resources', len(rd.code)), ('shader pairs', len(rd.pairs)), ('program databases not read', rd.unread)):
+        if v: stats[k] = v
     print(f'{rel}: ' + ', '.join(f'{k} {v}' for k, v in sorted(stats.items())), flush=True)
+    return FbRefs(rd.names, rd.code, rd.pairs)
+
+def fb_pairs(refs, keys):
+    """The vertex / pixel pairs of a Frostbite game's files (refs: FbRefs of every cas file, since a bundle in one names what another holds) as (vertex key, pixel key). keys: the shaders of the
+    split, which for such a game come from the run-time capture; a pair with a shader not among them is left out. So is one whose pixel shader reads an attribute its vertex shader does not write:
+    the program database's groups hold combinations the game never makes, Metal refuses the pipeline of one, and the prebuild would be taken up again at every start"""
+    by = collections.defaultdict(set)
+    for k, (_, st, ctl, code) in keys.items():
+        if st in ('vs', 'ps'): by[frostbite.shader_id(ctl, code)].add(k)
+    code = {s: i for r in refs for s, i in r.code.items()}; shaders = collections.defaultdict(set)
+    for r in refs:
+        for s, g in r.names.items(): shaders[g] |= by.get(code.get(s), set())
+    return {(v, p) for r in refs for a, b in r.pairs for v in shaders.get(a, ()) for p in shaders.get(b, ())
+            if keys[v][1] == 'vs' and keys[p][1] == 'ps' and ps_inputs(keys[p][3]) <= vs_outputs(keys[v][3])}
 
 UE_LEGACY = 'UE legacy pak'
 def ue_legacy_jobs(files, parts=64):
@@ -1897,6 +1920,10 @@ def group(label):
         if k in label: return g
     return 'other'
 
+def vs_outputs(code):
+    """Generic attributes a vertex shader writes: the SPH's output map at byte 54, 4 bits for each of the 32 attributes (Ryujinx ShaderHeader.OmapTypes), non-zero = written"""
+    return {i for i in range(32) if code[0x30 + 54 + (i >> 1)] >> ((i & 1) * 4) & 0xf}
+
 def ps_inputs(code):
     """Generic attributes a pixel shader reads: SPH words 6–13 are the input map, 8 bits for each of the 32 attributes (Ryujinx ShaderHeader.ImapTypes), non-zero = read; the translated MSL inputs are exactly user(locn<attribute>)"""
     return {i for i in range(32) if struct.unpack_from('<I', code, 0x30 + 4 * (6 + (i >> 2)))[0] >> ((i & 3) * 8) & 0xff}
@@ -1957,7 +1984,7 @@ def var_pairs(found):
     return {(v['vs'], v['ps']) + (('prog',) if '#BAHS#prog' in g else ()) for g, v in var.items() if 'vs' in v and 'ps' in v}
 
 def scan_file(args):
-    """→ (relative path, {key: …}, pairs, extra); extra = this file's Unity type trees, or 'defer' (no type tree, scanned again in the second pass)"""
+    """→ (relative path, {key: …}, pairs, extra); extra = this file's Unity type trees, 'defer' (no type tree, scanned again in the second pass), or a Frostbite cas file's FbRefs"""
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
     if ext in ('.data', '.patch', '.debug', '.nxpc') and os.path.exists(stem + '.dict'): return rel, {}, set(), {}   # read through its Next Level Games index (nlg_shaders)
@@ -1979,8 +2006,8 @@ def scan_file(args):
         big_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == FBCAS:   # a Frostbite cas file (fbcas_jobs), decoded block by block
-        fbcas_shaders(path, rel, found)
-        return rel, uniq_keys(found), var_pairs(found), trees
+        refs = fbcas_shaders(path, rel, found)
+        return rel, uniq_keys(found), var_pairs(found), refs
     if len(args) > 2 and args[2][0] == UE_LEGACY:   # files of a legacy Unreal pak (ue_legacy_jobs)
         ue_legacy_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -2039,6 +2066,13 @@ def scan_file(args):
         if not found and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: found += glslc_shaders(d, '/' + rel, need=False)
     return rel, uniq_keys(found), var_pairs(found), trees
 
+def pso_pairs_text(prog, fb):
+    """pso_pairs.tsv: the pairs only the pipeline prebuild reads (prog: BAHS program variations; fb: Frostbite's, fb_pairs). The prebuild's stamp covers this text, comments included, so
+    the header is the same as ever for a game without Frostbite pairs"""
+    what = "of Frostbite's shader permutations and shader program database" if fb else 'of agl program variations (BAHS) that shader_pairs.tsv does not hold'
+    return (f'# kind: evidence  vertex / pixel shader pairs {what}, for the pipeline prebuild only (generated by dm/gfx/tools/shader_split.py, do not edit): vertex key <TAB> pixel key\n'
+            + ''.join(f'{a}\t{b}\n' for a, b in sorted(prog | fb)))
+
 def uniq_keys(found):
     uniq = {}
     for where, st, ctl, code in found:
@@ -2060,7 +2094,7 @@ def nso_image(path):
 def main():
     romfs_l, main_l, pkg, mapout, factsout = sys.argv[1:6]
     pairsout = sys.argv[6] if len(sys.argv) > 6 else None
-    psopairsout = sys.argv[7] if len(sys.argv) > 7 else None   # pso_pairs.tsv: the pairs the pipeline prebuild takes besides shader_pairs.tsv (the BAHS program variations)
+    psopairsout = sys.argv[7] if len(sys.argv) > 7 else None   # pso_pairs.tsv: the pairs the pipeline prebuild takes besides shader_pairs.tsv (the BAHS program variations, Frostbite's pairs)
     # Several versions (base game + update): the RomFS and main arguments are comma-separated and paired one to one; the output is their union (keys are content hashes, shaders shared by versions appear once).
     # The first version's source column is unchanged; later versions are prefixed with their workspace directory name (e.g. v327680): /v327680/Shader/…, main@v327680. They sort after the first version, so existing rows keep their package indices.
     romfs_v, main_v = romfs_l.split(','), main_l.split(',')
@@ -2087,8 +2121,8 @@ def main():
             print(f'[RED] main holds GLSL sources and imports glslcCompile, but there are no captured GLSLC outputs in {cap}: the shaders the game compiles at run time will have no translation', flush=True)
         for nm in names: found += glslc_shaders(open(os.path.join(cap, nm), 'rb').read(), f'/glslc_capture/{nm}')
         # NVN programs the game set at run time, captured on the Mac (DM_NVN_SHDUMP, nvn_mtl.m: <key>.ctl = the 0x880-byte control section, <key>.code = the code area of the length its
-        # control +0x704 gives): <version dir>/nvn_capture, or DM_NVN_CAPTURE. EA SPORTS FC 27 keeps its shaders in Frostbite resources whose control sections and code areas lie apart in the
-        # decoded cas chunks (fbcas_shaders finds the control sections, but not which code goes with each); the game hands them to nvnProgramSetShaders paired, so they are taken from there
+        # control +0x704 gives): <version dir>/nvn_capture, or DM_NVN_CAPTURE. EA SPORTS FC 27's cas files hold copies of a shader that differ in the control section's hash at +0x7d0
+        # (frostbite.py shader_id), so in the key, and only the game shows which copy it loads
         ncap = os.environ.get('DM_NVN_CAPTURE') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'nvn_capture')
         names = sorted(f[:-4] for f in os.listdir(ncap) if f.endswith('.ctl') and os.path.exists(os.path.join(ncap, f[:-4] + '.code'))) if os.path.isdir(ncap) else []
         for nm in names:
@@ -2124,9 +2158,10 @@ def main():
     files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in zips and p not in eabigs and p not in fbcas]
     with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, eakeys)) as ex:
         results += list(ex.map(scan_file, big)) + list(ex.map(scan_file, files, chunksize=16))
-    trees, defer = {}, []
+    trees, defer, fbrefs = {}, [], []
     for rel, uniq, pr, extra in results:
         if extra == 'defer': defer.append(rel)
+        elif isinstance(extra, FbRefs): fbrefs.append(extra)
         elif extra: trees.update(extra)
     if defer:
         # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
@@ -2189,9 +2224,9 @@ def main():
             f.write('# kind: evidence  vertex / pixel shader pairs within BNSH variations (generated by dm/gfx/tools/shader_split.py, do not edit): vertex key <TAB> pixel key\n')
             for a, b in sorted(pairs): f.write(f'{a}\t{b}\n')
     if psopairsout:
-        with open(psopairsout, 'w') as f:
-            f.write('# kind: evidence  vertex / pixel shader pairs of agl program variations (BAHS) that shader_pairs.tsv does not hold, for the pipeline prebuild only (generated by dm/gfx/tools/shader_split.py, do not edit): vertex key <TAB> pixel key\n')
-            for a, b in sorted(prog - pairs): f.write(f'{a}\t{b}\n')
+        fb = fb_pairs(fbrefs, keys)
+        if fbrefs: print(f'Frostbite shader pairs: {len(fb):,} for the pipeline prebuild ({len({v for v, _ in fb}):,} vertex and {len({p for _, p in fb}):,} pixel shaders)')
+        with open(psopairsout, 'w') as f: f.write(pso_pairs_text(prog - pairs, fb - pairs))
     print(f'shaders: {len(rows)} (' + ', '.join(f'{STAGE_NAME[s]} {n}' for s, n in sorted(stat.items())) + '); sources ' + ', '.join(f'{g} {n}' for g, n in per_src.most_common()) + f'; compute shader answers {len(facts)} rows' + (f'; variation pairs {len(pairs)}' if pairsout else ''))
 
 if __name__ == '__main__': main()

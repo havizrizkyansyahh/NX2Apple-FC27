@@ -775,6 +775,22 @@ shader on a GPU.
 - **Found on:** [The Legend of Zelda: Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md#rendering-and-shaders), update 1.1.0: a 308.4 ms frame, 283.5 ms of it pipeline acquisition and 5.9 ms GPU work; with the tables the offline prebuild built all 7,495 bases. [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md#pipelines-on-a-cold-start): frames of 100–546 ms before, none of its bases compiled on the first start after.
 - **Check:** `test_nsp_mac_app`: `App.test_pipeline_pair_tables`, `App.test_split_pso_pairs` and `App.test_layout` fail without the tables in the packer; `Script.test_pack_command` checks the split's copy is passed only when the profile has no `pso_pairs.tsv`.
 
+### Shader pairs of Frostbite's cas files
+
+- **Symptom:** the first time a scene draws something, the picture stops for 50 ms to 2.7 s: EA SPORTS FC 27's first menus, team selection, cutscenes and the kick-off, though its GPU time is 4 ms a frame. The `pipelines up to frame` lines have hundreds of ms of pipelines on the submit thread and few or no draws with a hybrid pipeline, and `pso_offline_mac.log` says `the pair lists hold no pair: no pipeline archive`.
+- **Cause:** a draw whose pipeline is not built yet is drawn with its shader pair's pulling base ([Hybrid pipelines](../development.md#hybrid-pipelines)), which the prebuild makes from the profile's pairs. Frostbite hands NVN its shaders one stage at a time, and the split took them one by one from the run-time capture, so no table named a pair, there was no base, and every new pipeline was compiled while its draw waited. The profile did not name the game's depth mode either: bases made for `near = -w` are never found by a game that sets near = 0.
+- **Fix:** `shader_split.py` reads the pairs from the cas files (`frostbite.py`, which describes the layouts): the permutations of the expression shaders, one vertex and one pixel shader each, and the groups of the engine's shader program database, whose pairs are every vertex with every pixel shader of a group. `fb_pairs` turns them into keys through the captured shaders and leaves out a pair whose pixel shader reads an attribute the vertex shader does not write, which Metal refuses. They go to `pso_pairs.tsv`. The profile sets `depth_mode zero` and has a seed list. Without a stand-in, as in every game: pixel shaders with dual-source blending (their `_bd` library), draws without a pixel shader and vertex shaders that write the layer.
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360): 5,724 pairs; the files name 10,369 shaders. The first start without any recorded list, to a Kick Off match: 211 draws waited 8.5 s in the worst 300 frames before, 10 draws 0.2 s after; the longest frame went from 2,682 to 216 ms.
+- **Check:** `dm/gfx/tests/test_frostbite.py` (made-up cas files). `shader_split.log` has `Frostbite shader pairs: 5,724 for the pipeline prebuild`; that all of them link: `DM_PSO_PREBUILD=tool` ends with `0 failed`.
+
+### Frostbite cas blocks of 64 KB or more
+
+- **Symptom:** `shader_split.log` counts tens of thousands of `resyncs` in EA SPORTS FC 27's cas files and decodes 40 of their 89 GB; what the skipped blocks hold is never seen.
+- **Cause:** the split read a block's stored size from the last 16 bits of its header. The low digit of the compression field before it is bits 16 to 19 of that size (`0x1971`: 64 KB or more), so such a block did not look like one, and the walk went on at the next that did.
+- **Fix:** `fb_block` reads the 20 bits, and takes a stored block only when its size is the decoded size.
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360): 11 of its 10,369 shaders and 7 of its 5,724 pairs were in the skipped blocks. No shader of the split was missing, since they come from the run-time capture.
+- **Check:** `test_frostbite.py` (`test_code_over_several_blocks`); in the log the `resyncs` of a cas file are only its header and padding.
+
 ### Offline pipeline archive reuse and fallback
 
 - **Symptom:** a truncated `.mtl4a` reaches `MTL4ArchiveImpl::loadFromURL`; the bundle reports coverage with `0 of 0 probed bases found`; rebuilt shader libraries reuse an archive of their old binaries; or packing fails with `pso_offline: no base to build` when every eligible pair has function constants.
