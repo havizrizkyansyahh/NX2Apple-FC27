@@ -10474,6 +10474,9 @@ __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
         static double next, vp_was; double t = update.targetPresentationTimestamp;
         if (vp != vp_was || t > next + vp) { next = t; vp_was = vp; }   // the first callback, a new rate, or after a stall: the clock starts again here
         if (t < next - g_link_vhalf) return;
+        // A refresh almost on its slot (5% of a refresh) moves the slot onto it: a "120 Hz" screen runs at 120.0005 Hz or 119.88, and a clock that never followed it would drift to the middle
+        // between two refreshes and take now the one, now the other
+        if (fabs(t - next) < 0.1 * g_link_vhalf) next = t;
         next += vp; tol += 2 * g_link_vhalf;   // a tick lies up to half a refresh off its slot, so two of them up to one refresh nearer each other than the slots
     }
     pthread_mutex_lock(&g_link_mu);
@@ -10514,17 +10517,21 @@ __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 static CAMetalDisplayLink *g_link; static CFRunLoopRef g_link_rl; static int g_link_started;
 static int g_link_owns_layer, g_classic_busy;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
 static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mode) && g_link != nil; }
-// Screens whose refresh rate is not a multiple of the link's (144 or 165 Hz against 60 or 30): asked for 60 Hz, the system fires the link on every third refresh of a 165 Hz screen,
-// 55 Hz, and a game paced by the link runs at 55 fps (27.5 at 30). There the link runs at the screen's rate and only the refreshes nearest a steady clock of the wanted rate count as
-// ticks (g_link_vperiod, NvMetalDisplayLinkDelegate): 60 a second on average, each frame shown on the refreshes nearest its 1/60 s slot. DM_LINK_VTICK=0 keeps the system's choice.
-// In fullscreen the Mac front end switches such a screen to a rate that is a multiple where it has one (front_screen_match), and the range is set again for it (link_sync)
+// On a screen faster than the frame rate the link runs at the screen's rate, and one refresh per frame counts as a tick (g_link_vperiod, NvMetalDisplayLinkDelegate). Asked for 60 Hz instead,
+//  - a 120 Hz screen gave 30 callbacks a second in fullscreen (MacBook Pro M4 Pro, macOS 27.2): a callback comes only 16.6 ms ahead of its target there, the frame mostly reached the screen one
+//    refresh after that, and the system held the next callback until it was up, past the 60 Hz tick in between: every second tick lost, however little a frame costs. In a window, or with another
+//    window above the game's, callbacks come 50 ms ahead and none is lost;
+//  - a 165 Hz screen gives a callback on every third refresh, 55 a second, and a game paced by the link runs at 55 fps (27.5 at 30). Where the rate is not a multiple (144, 165 Hz) the ticks
+//    are the refreshes nearest a steady clock of the wanted rate: 60 a second on average, each frame shown on the refreshes nearest its 1/60 s slot.
+// DM_LINK_VTICK=0 keeps the system's choice.
+// In fullscreen the Mac front end switches a screen that is not a multiple to a rate that is where it has one (front_screen_match), and the range is set again for it (link_sync)
 __attribute__((weak)) int front_screen_max_fps(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) void front_screen_match(int fps) { (void)fps; }   // front_mac.m; graphics unit tests and iOS have none
 static CAFrameRateRange link_range(int mode) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_LINK_VTICK"); on = !(e && !strcmp(e, "0")); }
     int rate = mode == 3 ? 30 : mode == 2 ? 120 : 60, hz = on ? front_screen_max_fps() : 0;
-    if (mode != 2 && hz > rate && hz % rate) {
-        if (g_link_vperiod != 1.0 / rate) MLOG("display link at the screen's %d Hz, counting a tick every 1/%d s (the screen's rate is not a multiple of it)", hz, rate);
+    if (mode != 2 && hz > rate) {
+        if (g_link_vperiod != 1.0 / rate) MLOG("display link at the screen's %d Hz, counting a tick every 1/%d s", hz, rate);
         g_link_vhalf = 0.5 / hz; g_link_vperiod = 1.0 / rate;
         return CAFrameRateRangeMake(rate, hz, hz);
     }
