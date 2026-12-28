@@ -45,6 +45,8 @@ int g_nmod;
 uint64_t g_t0_ns;
 __thread _Atomic int dm_host_work;
 pthread_key_t g_key18;
+pthread_key_t g_keytlr;   // created, so svc_thread_main_init finds no TLR (key number 0 would read the pthread itself)
+__attribute__((constructor)) static void make_keys(void) { pthread_key_create(&g_keytlr, NULL); }
 void crash_thread_init(void) {}
 void guest_thread_init(void) {}
 void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp) { (void)entry; (void)arg; (void)sp; abort(); }

@@ -16,3 +16,5 @@ uint64_t guest_ns(void) { return now_ns(); }
 int dm_detclock_enabled(void) { return 0; }
 __thread _Atomic int dm_host_work;   // referenced by hle_thread.c; in the host it is defined in hle_nvn.c
 pthread_key_t g_key18;   // read by hle_thread.c's SVC entry and pause signal; in the host it is defined in loader.c (never created here: those paths do not run)
+pthread_key_t g_keytlr;   // svc_thread_main_init reads it on the main thread: created here, so it reads as no TLR (key number 0 would read the pthread itself)
+__attribute__((constructor)) static void make_keys(void) { pthread_key_create(&g_keytlr, NULL); }

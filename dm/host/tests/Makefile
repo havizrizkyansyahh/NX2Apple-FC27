@@ -133,6 +133,13 @@ preempt: $(B)/t_preempt
 	$(B)/t_preempt
 	$(B)/t_preempt --all-peers
 run: $(B)/t_preempt
+# A contended lock must not cost the host's sleep and wake-up at every pass.
+$(B)/t_lock_convoy: t_lock_convoy.c t_condvar_stub.c ../hle_thread.c ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
+	clang -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_lock_convoy.c t_condvar_stub.c ../hle_profile.c
+.PHONY: lock-convoy
+lock-convoy: $(B)/t_lock_convoy
+	$(B)/t_lock_convoy
+run: lock-convoy
 # the Vorbis tests build their own packets and need no game profile (they build without GAME)
 $(B)/t_vorbis: t_vorbis.c ../../third_party/stb_vorbis/stb_vorbis.c | $(B)
 	clang -O1 -g -Wno-unused-function -Wno-tautological-compare -o $@ t_vorbis.c

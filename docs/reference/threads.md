@@ -71,6 +71,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Fix:** type 3 compares the 64-bit value (`hle_thread.c`).
 - **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md) (SDK 19.3.11): Z-A does not call it, but the SDK has it.
 
+### Lock convoys
+
+- **Symptom:** frames of 60–80 ms at camera cuts during play (close-ups, replays) in a game that otherwise holds 60 fps, with no new pipeline, no upload and little GPU time in their `[longframe]` lines. In a hitch dump (`DM_HITCH_DUMP=30:200`) several guest threads wait on one lock word or sit in `__psynch_mutexwait` under `svc_thread`; in a Time Profiler trace they are off the CPU most of the time.
+- **Cause:** a lock convoy: threads that take one lock all the time and find it taken every time. FC 27's three job threads get or create shader programs under a global lock (`main+0x9923500`). The lock is EAThread's futex (`main+0x1575f40`), whose unlock hands a contended lock to a waiter through an `nn::os` semaphore, so the next owner is always a thread that has to wake up first. On the host each pass cost a pthread's sleep and wake-up, about 8 µs on an M4 Pro whatever the work under the lock, and a cut makes thousands of them; the three threads were on a CPU 22% of the time in such frames. The lock of the thread SVCs (`G` in `hle_thread.c`) made it worse: a thread that found it taken went to sleep as well.
+- **Fix:** a thread whose last wait was over within 20 µs polls that long for the end of the next one before it sleeps, without holding `G` (`block` in `hle_thread.c`). A thread whose waits are longer never polls, so an idle worker costs nothing more. The SVCs a game issues all the time poll up to 5 µs for `G` before they sleep on it (`lock_G`).
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360). 167 s of a match on an M4 Pro, without a window: 30 frames over 24 ms, seven of them 60–81 ms, before; 8 with the first part of the fix and 4 with both, the longest 44 ms (one job thread's own work). CPU energy 1.19 → 1.06 W; about 250 polls a second end in vain, 5 ms of CPU. Not measured on an iPhone.
+- **Check:** `make -C dm/host/tests GAME=0100C49025D3E000 lock-convoy`, through the real SVCs. A contended lock with 2 µs of work under it passes on every 2.4 µs (8.0 before); six threads with an event each switch context 0.001 times per SVC (0.05 before); a thread whose waits last 300 µs uses 3 µs of CPU per wait, as before (23 if every wait polled); waits of mixed lengths lose no wake; timed waits still time out.
+
 ### Late PhysX task destructor after the unlock
 
 - **Symptom:** a PhysX worker crashes in a task's `removeReference` with a null task manager, right as the game switches to 30 fps (`pc=main+0x10ccf28`, `lr=main+0x13c236c`); on the iPhone and in 2 of 5 Mac runs, in every Mac run with 12 busy loops loading the CPU.
