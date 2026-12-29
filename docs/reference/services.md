@@ -411,6 +411,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Super Mario 3D World + Bowser's Fury](../../dm/games/010028600EBDA000/README.md) (SDK 10, `ListAllUsers`); [Octopath Traveler 0](../../dm/games/01005270232F2000/README.md) (`PushOpenUsers`); [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md) (the friends calls); [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (the Nintendo Account request); [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) (SDK 7, `pdm`); [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md) (SDK 10.4.1: the friend requests); [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md) (SDK 11.4.3: `LoadCachedNintendoAccountInfo`).
 - **Note:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md)'s `account::OpenPreselectedUser` and `account::GetLastOpenedUser` are in [SDK calls that open a system service through sm](#sdk-calls-that-open-a-system-service-through-sm); SDK 6's `OpenPreselectedUser` in [SDK 6's `account::OpenPreselectedUser` returns a Result](#sdk-6s-accountopenpreselecteduser-returns-a-result); SDK 4's `GetBlockedUserList` without a `Uid` in [SDK 4's `friends::GetBlockedUserList` without a `Uid`](#sdk-4s-friendsgetblockeduserlist-without-a-uid); the save thumbnail calls in [Directory, file data cache and save-thumbnail calls](#directory-file-data-cache-and-save-thumbnail-calls).
 
+### A guest player's user handle was never opened
+
+- **Symptom:** the game ends the moment a second controller joins, or at its start when two are connected: `FATAL account::GetUserId: the handle was not issued by the host (0x3f80000000000002)`, `bt: abort h_acc_GetNick+0 main+0x237768c main+0x1f66114 main+0x1f673b8 …`.
+- **Cause:** for a controller without a user account the game makes a guest, and passes the guest's constructor (`main+0x23775a0`) a `UserHandle` it never filled in (a local of `main+0x1f670e0`). The SDK's `GetUserId` copies the handle's first 16 bytes and returns 0, with no check (`sdk+0x1c0040`, SDK 22.2.0), and the game does not use a guest's id. The host's version ended the game on a handle it had not issued.
+- **Fix:** `account::GetUserId` copies as the SDK does (`hle_account.c`, unit test `t_account`).
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360): no two controllers could play, whatever kind they were.
+
 ### Mii database answered by the host
 
 - **Symptom:** `[RED] sf: the game connects to service mii:e … mii:u itself`, then an abort.
