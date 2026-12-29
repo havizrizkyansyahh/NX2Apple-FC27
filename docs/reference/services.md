@@ -258,6 +258,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** every menu, the cards, the map's drag and flick worked by touch with it. `DM_TOUCH_LOG=1` logs each gesture entry, and a `DM_CTL` line `drag <x0> <y0> <x1> <y1> [seconds]` moves a finger for testing pans and swipes on the Mac.
 - **Found on:** [Taiko Risshiden V DX](../../dm/games/0100346017304000/README.md) (SDK 12.3.3, Koei Tecmo's KTGL).
 
+### Two gamepads on one USB plug are one controller
+
+- **Symptom:** two gamepads that share one USB plug give one player only: the log names a single controller (`controller 'Twin USB Gamepad      ' connected: player 1 (npad 0)`) and the game shows no player 2.
+- **Cause:** the plug is one USB device (`0810:0001`, "Twin USB Gamepad") with one HID interface, which sends the first pad as input report 1 and the second as report 2. GameController makes one controller of a device, so it has one for the pair.
+- **Fix:** the Mac's front end reads that device's reports itself, next to the system's own reader (IOKit's HID manager, not exclusive, no permission prompt), and leaves GameController's one controller for the pair out (`front_mac.m` `twin_*`, which goes by the product name: a `GCController` has no device identity). `twin_pad.h` has the report layout and decodes it. The device sends both reports whether or not somebody holds the second pad, so each pad becomes a player with its first button: whichever is pressed first is player 1. After the plug was pulled each pad gets its player back. `DM_PAD_MERGE=1` still gives everything to player 1.
+- **Check:** `t_hid` (`t_twin_decode`, `t_twin_players`). In a match on the Mac, with the device's reports injected, each pad moved its own team; pulling the plug paused the match, and both pads came back as the players they were. The real pads joined as players 1 and 2 in play.
+- **Found on:** EA SPORTS FC 27 1.8F.2caf (v655360), with two PlayStation-style pads on one cable.
+
 ### Mouse, keyboard and key code maps
 
 - **Symptom:** the first boot aborted in `hid::GetMouseState` (the SDK's mouse resource was never initialized).

@@ -6,6 +6,7 @@ static int hid_clock_gettime(clockid_t clock, struct timespec *ts);
 #include "../hle_hid.c"
 #undef clock_gettime
 #include "../pad_slots.h"
+#include "../twin_pad.h"
 
 static int checks, fails, g_mode = 1, g_signals;
 static void *g_signalled;
@@ -26,6 +27,8 @@ int hle_signal_bound_system_event(void *g) { g_signalled = g; g_signals++; retur
 void dm_gfx_texlist(int target) { (void)target; }
 void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; }
 void dm_ctl_peek(uint64_t a, int n) { (void)a; (void)n; }
+void dm_ctl_poke(uint64_t a, const char *hex) { (void)a; (void)hex; }
+void dm_ctl_watch(const char *e) { (void)e; }
 void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path) { (void)a; (void)n; (void)path; }
 void dm_ctl_cvar_i32(uint64_t off, int32_t v) { (void)off; (void)v; }
 void dm_ctl_cvar_f32(uint64_t off, float v) { (void)off; (void)v; }
@@ -56,6 +59,61 @@ static void t_slots(void) {
     CHECK(pad_slot_take(&s, NULL, "x") == -1 && pad_slot_free(&s, NULL) == -1, "no owner, no slot");
     memset(&s, 0, sizeof s);   // DM_KBD_PLAYER=own: the keyboard holds player 1 for good
     CHECK(pad_slot_take(&s, &kbd, "keyboard") == 0 && pad_slot_take(&s, &a, "Xbox Wireless Controller") == 1, "with the keyboard on its own the first controller is player 2");
+}
+
+// Two gamepads on one plug (twin_pad.h): the reports of a "Twin USB Gamepad" (0810:0001), as captured from two pads on one cable
+static twin_state twin_of(const uint8_t r[8]) { twin_state s; memset(&s, 0xff, sizeof s); CHECK(twin_decode(r, 8, &s) >= 0, "a pad's report"); return s; }
+#define REPORT(...) ((const uint8_t[8]){__VA_ARGS__})
+static void t_twin_decode(void) {
+    twin_state s;
+    CHECK(twin_decode(REPORT(1, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0), 8, &s) == 0 && !s.buttons && !s.lx && !s.ly && !s.rx && !s.ry, "report 1 is the first pad, at rest");
+    CHECK(twin_decode(REPORT(2, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0), 8, &s) == 1, "report 2 is the second pad");
+    CHECK(twin_decode(REPORT(0, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0), 8, &s) == -1 && twin_decode(REPORT(3, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0), 8, &s) == -1, "another report is no pad");
+    CHECK(twin_decode(REPORT(1, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0), 6, &s) == -1 && twin_decode(NULL, 0, &s) == -1, "a short report is ignored");
+    // Buttons 1..12 by position, as the front end maps a GameController pad: triangle X, circle A, cross B, square Y, then L2 R2 L1 R1, select, start and the stick presses
+    static const uint64_t want[12] = {DM_BTN_X, DM_BTN_A, DM_BTN_B, DM_BTN_Y, DM_BTN_ZL, DM_BTN_ZR, DM_BTN_L, DM_BTN_R, DM_BTN_MINUS, DM_BTN_PLUS, DM_BTN_LS, DM_BTN_RS};
+    for (int b = 0; b < 12; b++) {
+        uint8_t r[8] = {1, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0}; if (b < 4) r[5] |= (uint8_t)(0x10 << b); else r[6] = (uint8_t)(1 << (b - 4));
+        CHECK(twin_of(r).buttons == want[b], "each button on its own");
+    }
+    static const uint64_t hat[8] = {DM_BTN_UP, DM_BTN_UP | DM_BTN_RIGHT, DM_BTN_RIGHT, DM_BTN_DOWN | DM_BTN_RIGHT, DM_BTN_DOWN, DM_BTN_DOWN | DM_BTN_LEFT, DM_BTN_LEFT, DM_BTN_UP | DM_BTN_LEFT};
+    for (int h = 0; h < 16; h++) CHECK(twin_of(REPORT(2, 0x80, 0x80, 0x80, 0x80, (uint8_t)h, 0, 0)).buttons == (h < 8 ? hat[h] : 0), "the D-pad's eight directions, released above");
+    CHECK(twin_of(REPORT(1, 0x80, 0x80, 0x80, 0x80, 0x42, 0x20, 0xff)).buttons == (DM_BTN_RIGHT | DM_BTN_B | DM_BTN_PLUS), "several at once; the vendor byte is no button");
+    // Sticks: byte 3 / 4 the left one, 1 / 2 the right one; the device's down is positive, the game's up is
+    s = twin_of(REPORT(1, 0x80, 0x80, 0xff, 0x00, 0x0f, 0, 0)); CHECK(s.lx == DM_STICK_MAX && s.ly == DM_STICK_MAX && !s.rx && !s.ry, "left stick up and right");
+    s = twin_of(REPORT(1, 0x80, 0x80, 0x00, 0xff, 0x0f, 0, 0)); CHECK(s.lx == -DM_STICK_MAX && s.ly == -DM_STICK_MAX, "left stick down and left");
+    s = twin_of(REPORT(2, 0xff, 0x00, 0x80, 0x80, 0x0f, 0, 0)); CHECK(s.rx == DM_STICK_MAX && s.ry == DM_STICK_MAX && !s.lx && !s.ly, "right stick up and right");
+    s = twin_of(REPORT(1, 0x80, 0x80, 0xc0, 0x80, 0x0f, 0, 0)); CHECK(s.lx > DM_STICK_MAX * 45 / 100 && s.lx < DM_STICK_MAX * 55 / 100 && !s.ly, "half way is half way");
+    s = twin_of(REPORT(1, 0x88, 0x7a, 0x7b, 0x86, 0x0f, 0, 0)); CHECK(!s.lx && !s.ly && !s.rx && !s.ry, "a stick resting a few steps off the middle is at rest");
+    s = twin_of(REPORT(1, 0x80, 0x80, 0xff, 0x84, 0x0f, 0, 0)); CHECK(s.lx == DM_STICK_MAX && s.ly < 0 && s.ly > -DM_STICK_MAX / 16, "a deflected stick keeps its small part");
+}
+static void t_twin_players(void) {
+    pad_slots s; memset(&s, 0, sizeof s); twin_pad t[2]; int p = -2; static char gc, kbd;
+    twin_names(t, "Twin USB Gamepad      ");
+    CHECK(!strcmp(t[0].name, "Twin USB Gamepad, pad 1") && !strcmp(t[1].name, "Twin USB Gamepad, pad 2"), "each pad has a name of its own");
+    #define SEND(on, ...) twin_input(t, &s, REPORT(__VA_ARGS__), 8, on, &p)
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0) == TWIN_NOTHING && SEND(1, 2, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0) == TWIN_NOTHING && !pad_slot_mask(&s), "pads at rest are no players");
+    CHECK(SEND(1, 2, 0x80, 0x80, 0x00, 0x00, 0x0f, 0, 0) == TWIN_NOTHING && !pad_slot_mask(&s), "nor is an empty socket that reports a tilted stick");
+    CHECK(SEND(1, 2, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_JOINED && p == 0, "the first pad to press a button is player 1, whichever it is");
+    CHECK(SEND(1, 2, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_NOTHING, "the same report again changes nothing");
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x2f, 0, 0) == TWIN_JOINED && p == 1 && pad_slot_mask(&s) == 3, "the other one is player 2");
+    CHECK(SEND(1, 1, 0x80, 0x80, 0xff, 0x80, 0x0f, 0, 0) == TWIN_CHANGED && p == 1 && t[0].now.lx == DM_STICK_MAX && !t[0].now.buttons, "then each change is its player's");
+    CHECK(SEND(1, 2, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0) == TWIN_CHANGED && p == 0 && !t[1].now.buttons, "a release too");
+    CHECK(SEND(0, 1, 0x80, 0x80, 0x80, 0x80, 0x1f, 0, 0) == TWIN_NOTHING && t[0].now.buttons == DM_BTN_X && !t[0].now.lx, "out of focus the state is kept, nothing is sent");
+    CHECK(twin_input(t, &s, REPORT(7, 0, 0, 0, 0, 0, 0, 0), 8, 1, &p) == TWIN_NOTHING, "another report does nothing");
+    CHECK(pad_slot_free(&s, &t[0]) == 1 && pad_slot_free(&s, &t[1]) == 0, "unplugged");
+    twin_names(t, "Twin USB Gamepad      ");
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_JOINED && p == 1, "plugged in again a pad gets its player back");
+    memset(&s, 0, sizeof s); twin_names(t, "x"); pad_slot_take(&s, &gc, "Xbox Wireless Controller");
+    CHECK(SEND(0, 1, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_NOTHING && pad_slot_mask(&s) == 1, "out of focus nobody joins");
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x2f, 0, 0) == TWIN_JOINED && p == 1 && SEND(1, 2, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_JOINED && p == 2, "beside another controller they are the next players");
+    memset(&s, 0, sizeof s); twin_names(t, "x"); pad_slot_take(&s, &kbd, "keyboard");
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_JOINED && p == 1, "with the keyboard as player 1 the first pad is player 2");
+    memset(&s, 0, sizeof s); twin_names(t, "x"); static char many[DM_PLAYERS]; for (int i = 0; i < DM_PLAYERS; i++) pad_slot_take(&s, &many[i], "Pro Controller");
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_NOTHING, "with every player taken a pad is not used");
+    pad_slot_free(&s, &many[3]);
+    CHECK(SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x0f, 0, 0) == TWIN_NOTHING && SEND(1, 1, 0x80, 0x80, 0x80, 0x80, 0x4f, 0, 0) == TWIN_JOINED && p == 3, "until one leaves");
+    #undef SEND
 }
 
 static void t_npads(void) {
@@ -208,7 +266,7 @@ static void t_rumble_log(void) {
 
 int main(void) {
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
-    t_slots();
+    t_slots(); t_twin_decode(); t_twin_players();
     t_npads();
     t_vibration();
     t_rumble_log();

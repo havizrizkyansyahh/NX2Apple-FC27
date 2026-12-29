@@ -5,16 +5,19 @@
 // Controllers: buttons by position as on the iPhone (right A, bottom B, top X, left Y), shoulders L R, triggers ZL ZR, Menu + Options −, both sticks and their presses.
 // Each controller is a player of its own (local co-op): the first one connected is player 1, together with the keyboard, the next player 2, and so on up to 8 (pad_slots.h);
 // DM_PAD_MERGE=1 merges every controller into player 1 instead, DM_KBD_PLAYER=own makes the keyboard player 1 on its own, with the controllers from player 2 on.
+// Two gamepads on one USB plug (0810:0001) are a player each too: GameController has one controller for the pair, so their reports are read here (twin_pad.h).
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <GameController/GameController.h>
+#include <IOKit/hid/IOHIDManager.h>
 #include "dm.h"
 #include "dm_input.h"
 #include "front.h"
 #include "touchpad_geometry.h"   // the virtual pad iOS draws, so the preview matches it
 #include "hle.h"
 #include "pad_slots.h"
+#include "twin_pad.h"
 #include "haptics_apple.h"
 #include <signal.h>
 #include <math.h>
@@ -131,6 +134,29 @@ static void pad_read(GCExtendedGamepad *g) {
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
 static void npad_name(int p, char *out, size_t cap) { uint32_t id = dm_player_npad(p); if (id == 0x20) snprintf(out, cap, "handheld"); else snprintf(out, cap, "%u", id); }
+// The connected devices that carry two gamepads (twin_pad.h), read on the main run loop beside the system's own reader (not exclusively). GameController's one controller for such
+// a device is left out, or both pads would play as player 1 as well. It has no device identity, only the device's name, so it is recognized by that, and still after the pair was
+// unplugged: GameController and the HID manager hear of the cable at slightly different times
+typedef struct { IOHIDDeviceRef dev; char product[64]; uint8_t report[64]; twin_pad pad[2]; } twin_dev;
+static twin_dev g_twin[DM_PLAYERS / 2];
+static twin_dev *twin_find(IOHIDDeviceRef dev) { for (size_t i = 0; i < sizeof g_twin / sizeof *g_twin; i++) if (g_twin[i].dev == dev) return &g_twin[i]; return NULL; }
+static int twin_covers(GCController *c) {
+    for (size_t i = 0; i < sizeof g_twin / sizeof *g_twin; i++) if (g_twin[i].product[0] && !strcmp(g_twin[i].product, pad_name(c))) return 1;
+    return 0;
+}
+static twin_pad *twin_of_player(int p) {
+    for (size_t i = 0; i < sizeof g_twin / sizeof *g_twin; i++) for (int k = 0; g_twin[i].dev && k < 2; k++) if (g_slots.owner[p] == &g_twin[i].pad[k]) return &g_twin[i].pad[k];
+    return NULL;
+}
+static void twin_send(int p, const twin_state *s) { dm_pad_set_player(p, s->buttons, s->lx, s->ly, s->rx, s->ry); }
+static void twin_report(void *ctx, IOReturn r, void *sender, IOHIDReportType type, uint32_t id, uint8_t *data, CFIndex n) {
+    (void)sender; (void)type; (void)id;
+    twin_dev *t = ctx; int p = 0; char nb[16]; if (r != kIOReturnSuccess || n < 0) return;
+    int did = twin_input(t->pad, &g_slots, data, (size_t)n, g_input_on, &p); if (did == TWIN_NOTHING) return;
+    twin_pad *pad = twin_of_player(p);
+    if (did == TWIN_JOINED) { npad_name(p, nb, sizeof nb); LOG("controller '%s' joined: player %d (npad %s)", pad->name, p + 1, nb); dm_pad_players(pad_slot_mask(&g_slots)); }
+    twin_send(p, &pad->now);
+}
 // Called at start and on every connect / disconnect (gone: the controller that was just removed, nil on a connect)
 static void pads_changed(GCController *gone) {
     if (g_merge) {
@@ -143,14 +169,14 @@ static void pads_changed(GCController *gone) {
         return;
     }
     NSArray<GCController *> *now = GCController.controllers; char nb[16];
-    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]])) {
+    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || twin_covers(g_held[p]) || ![now containsObject:g_held[p]])) {
         npad_name(p, nb, sizeof nb); LOG("controller '%s' disconnected: player %d (npad %s) is free", pad_name(g_held[p]), p + 1, nb);
         g_held[p].extendedGamepad.valueChangedHandler = nil;
         dm_haptics_apple_controller(p, nil);
         pad_slot_free(&g_slots, (__bridge const void *)g_held[p]); g_held[p] = nil;
         dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     }
-    for (GCController *c in now) if (c.extendedGamepad && c != gone && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) {
+    for (GCController *c in now) if (c.extendedGamepad && c != gone && !twin_covers(c) && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) {
         int p = pad_slot_take(&g_slots, (__bridge const void *)c, pad_name(c));
         if (p < 0) { LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS); continue; }
         g_held[p] = c;
@@ -159,6 +185,39 @@ static void pads_changed(GCController *gone) {
         pad_read(c.extendedGamepad);
     }
     dm_pad_players(pad_slot_mask(&g_slots));
+}
+static void twin_added(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) {
+    (void)ctx; (void)r; (void)sender;
+    twin_dev *t = twin_find(dev) ? NULL : twin_find(NULL); if (!t) return;   // known already, or more pairs than players
+    CFTypeRef v = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
+    if (!v || CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, t->product, sizeof t->product, kCFStringEncodingUTF8)) snprintf(t->product, sizeof t->product, "Gamepad pair");
+    twin_names(t->pad, t->product); t->dev = (IOHIDDeviceRef)CFRetain(dev);
+    IOHIDDeviceRegisterInputReportCallback(dev, t->report, sizeof t->report, twin_report, t);
+    LOG("controller '%s': two gamepads on one plug, each becomes a player with its first button", t->product);
+    pads_changed(nil);   // GameController's controller for the pair gives its player back
+}
+static void twin_removed(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) {
+    (void)ctx; (void)r; (void)sender;
+    twin_dev *t = twin_find(dev); char nb[16]; if (!t) return;
+    for (int k = 0; k < 2; k++) {
+        int p = pad_slot_free(&g_slots, &t->pad[k]); if (p < 0) continue;
+        npad_name(p, nb, sizeof nb); LOG("controller '%s' disconnected: player %d (npad %s) is free", t->pad[k].name, p + 1, nb);
+        dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    }
+    IOHIDDeviceRegisterInputReportCallback(dev, t->report, sizeof t->report, NULL, NULL);
+    CFRelease(t->dev); t->dev = NULL;
+    pads_changed(nil);
+}
+static void twin_start(void) {
+    static IOHIDManagerRef m; m = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    IOHIDManagerSetDeviceMatching(m, (__bridge CFDictionaryRef)@{@kIOHIDVendorIDKey: @0x0810, @kIOHIDProductIDKey: @0x0001});
+    IOHIDManagerRegisterDeviceMatchingCallback(m, twin_added, NULL); IOHIDManagerRegisterDeviceRemovalCallback(m, twin_removed, NULL);
+    IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    IOReturn r = IOHIDManagerOpen(m, kIOHIDOptionsTypeNone);
+    if (r != kIOReturnSuccess) LOG("[RED] gamepad pairs: IOHIDManagerOpen returned %#x; two gamepads on one plug stay one controller", r);
+    CFSetRef now = IOHIDManagerCopyDevices(m); if (!now) return;   // those already plugged in, before GameController's controller for them takes a player; the callback skips them later
+    for (id dev in (__bridge NSSet *)now) twin_added(NULL, kIOReturnSuccess, m, (__bridge IOHIDDeviceRef)dev);
+    CFRelease(now);
 }
 // Focus: a window that is no longer key sees no key-up, mouse-up or controller release, so whatever is held when it loses focus (another app, the text box, minimized) would
 // stay pressed in the game. The front end releases only what it pressed itself: player 1's pad and the touch are also DM_KEYS / DM_CTL's (hle_hid.c), and a scripted hold goes on.
@@ -169,12 +228,15 @@ static void input_release(void) {
     g_btn = 0; g_w = g_a = g_s = g_d = 0; push();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
     if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) { dm_pad_set(0, 0, 0, 0, 0); break; } }
-    else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] || twin_of_player(p)) dm_pad_set_player(p, 0, 0, 0, 0, 0);
 }
 static void input_resume(void) {
     g_input_on = 1;
     if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) pad_read(c.extendedGamepad); }
-    else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p].extendedGamepad) pad_read(g_held[p].extendedGamepad);
+    else for (int p = 0; p < DM_PLAYERS; p++) {
+        if (g_held[p].extendedGamepad) pad_read(g_held[p].extendedGamepad);
+        twin_pad *t = twin_of_player(p); if (t) twin_send(p, &t->now);
+    }
 }
 static void pads_start(void) {
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
@@ -183,6 +245,7 @@ static void pads_start(void) {
     if (g_kbd_own) pad_slot_take(&g_slots, &kbd, "keyboard");   // holds player 1 for good
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : g_kbd_own ? "the keyboard is player 1, each controller a player of its own from player 2 on (DM_KBD_PLAYER=own)"
                                                                            : "each controller is a player of its own, the keyboard plays with player 1");
+    if (!g_merge) twin_start();
     pads_changed(nil);
 }
 
